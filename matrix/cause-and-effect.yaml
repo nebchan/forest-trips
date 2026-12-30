@@ -1,0 +1,204 @@
+# Forest containment cause and effect matrix
+#
+# This file is the single source of truth for Forest's automated containment.
+# The logic solver (part 2), the FAT harness (part 3) and the bypass register
+# (part 4) all read it. Change it under management of change, never by hand
+# in production.
+#
+# Forest is a fictional e-commerce company. Time budgets, integrity levels and
+# thresholds below are Forest's own engineering assumptions, not AWS guidance.
+
+version: 0.1.0
+revision_note: Initial issue for design review (part 1)
+
+# Containment integrity levels: Forest's own scheme, the cyber stand-in for SIL.
+# The level sets how independent the sensors must be and how often the
+# function is proof tested.
+integrity_levels:
+  CIL-1:
+    meaning: Reversible effect, limited consequence if the function fails
+    proof_test_interval_days: 180
+  CIL-2:
+    meaning: Customer data or production workloads at risk if the function fails
+    proof_test_interval_days: 90
+  CIL-3:
+    meaning: Account-wide control or the safety system itself at risk
+    proof_test_interval_days: 30
+
+# Sensors. "source" is the raw telemetry stream the cause ultimately depends on.
+# Two causes on the same source are not independent, whatever product raises them.
+causes:
+  C-01:
+    description: Web tier instance credentials used from outside AWS
+    sensor: GuardDuty UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.OutsideAWS
+    source: cloudtrail
+  C-02:
+    description: Web tier instance fans out east-west to many hosts or ports
+    sensor: VPC Flow Logs, Forest detector (more than 20 internal destinations in 60 s)
+    source: vpc-flow-logs
+  C-03:
+    description: Web tier role calls discovery APIs it never needs
+    sensor: CloudTrail, Forest detector (iam:List*, s3:ListAllMyBuckets, ec2:Describe* by web role)
+    source: cloudtrail
+  C-04:
+    description: Runtime threat finding on a web tier instance
+    sensor: GuardDuty Runtime Monitoring finding, resource in web tier
+    source: host-runtime
+  C-05:
+    description: Deploy role writes IAM outside an approved pipeline run
+    sensor: CloudTrail, Forest detector (iam:Attach*, iam:Put*Policy, iam:CreateAccessKey, iam:CreateUser by deploy role with no matching pipeline run)
+    source: cloudtrail
+  C-06:
+    description: Anomalous privilege escalation pattern
+    sensor: GuardDuty PrivilegeEscalation:IAMUser/AnomalousBehavior
+    source: cloudtrail
+  C-07:
+    description: Logistics supplier role reads order data above its normal rate
+    sensor: CloudTrail S3 data events, Forest detector (more than 500 GetObject in 5 min by supplier role)
+    source: cloudtrail-s3-data
+  C-08:
+    description: Logistics supplier role used from an unregistered network
+    sensor: CloudTrail, Forest detector (supplier role session source IP outside the supplier's registered ranges)
+    source: cloudtrail
+  C-09:
+    description: Audit logging stopped or deleted
+    sensor: CloudTrail StopLogging or DeleteTrail event, or GuardDuty Stealth:IAMUser/CloudTrailLoggingDisabled
+    source: cloudtrail
+  C-10:
+    description: Database snapshot shared with an external account
+    sensor: CloudTrail ModifyDBSnapshotAttribute or ModifyDBClusterSnapshotAttribute adding a non-Forest account
+    source: cloudtrail
+
+# Final elements: the actions that put the system into its safe state.
+final_elements:
+  FE-01:
+    description: Revoke all active sessions for the web tier role
+    mechanism: Attach AWSRevokeOlderSessions-style inline deny on aws:TokenIssueTime
+    reversible: true
+  FE-02:
+    description: Swap the instance onto an isolation security group
+    mechanism: ModifyInstanceAttribute groups -> forest-isolation-sg (no rules)
+    reversible: true
+  FE-03:
+    description: Deny the instance's address in the subnet network ACL
+    mechanism: CreateNetworkAclEntry deny, both directions, low rule number
+    reversible: true
+    note: Security group changes do not cut tracked connections. The NACL entry does.
+  FE-04:
+    description: Snapshot the instance volumes for forensics
+    mechanism: CreateSnapshots, tagged with the trip ID
+    reversible: true
+    safety_related: false
+  FE-05:
+    description: Revoke all active sessions for the deploy role
+    mechanism: Attach AWSRevokeOlderSessions-style inline deny on aws:TokenIssueTime
+    reversible: true
+  FE-06:
+    description: Deny IAM writes by the deploy role
+    mechanism: Attach inline deny iam:* (except read) to the deploy role
+    reversible: true
+  FE-07:
+    description: Disable the logistics supplier's cross-account role
+    mechanism: Attach inline deny-all to the supplier role
+    reversible: true
+  FE-08:
+    description: Restart audit logging
+    mechanism: StartLogging on the organisation trail
+    reversible: true
+  FE-09:
+    description: Revoke sessions of the principal that triggered the cause
+    mechanism: Inline deny on aws:TokenIssueTime for the actor role
+    reversible: true
+  FE-10:
+    description: Remove the external account from the snapshot share
+    mechanism: ModifyDBSnapshotAttribute values-to-remove
+    reversible: true
+
+# Containment functions: the cyber equivalent of SIFs.
+# attack_safety_time_s: from the cause becoming detectable to the point the
+#   consequence can no longer be prevented (Forest's estimate).
+# required_response_s: sensor + logic + final element, end to end. Forest uses
+#   the process industry rule of thumb of no more than half the safety time.
+functions:
+  CF-01:
+    name: Stolen web tier credentials
+    hazard: Instance role credentials stolen and used to read customer data
+    integrity_level: CIL-2
+    causes: [C-01]
+    voting: 1oo1
+    effects: [FE-01, FE-02, FE-03, FE-04]
+    attack_safety_time_s: 300
+    required_response_s: 120
+    reset: manual
+    bypass_permitted: false
+    spurious_trip_cost: Low. The auto scaling group replaces the node and the role issues fresh credentials.
+
+  CF-02:
+    name: Compromised web tier instance
+    hazard: Foothold on a web node used to move laterally towards the data tier
+    integrity_level: CIL-2
+    causes: [C-02, C-03, C-04]
+    voting: 2oo3
+    effects: [FE-02, FE-03, FE-04]
+    attack_safety_time_s: 600
+    required_response_s: 300
+    reset: manual
+    bypass_permitted: true
+    bypass_conditions: Authorised penetration test, named instances only, 8 hour maximum
+    spurious_trip_cost: Low per node, but a noisy sensor could drain the fleet, so it votes.
+
+  CF-03:
+    name: Pipeline privilege escalation
+    hazard: Compromised CI/CD identity grants itself or a new principal account-wide access
+    integrity_level: CIL-3
+    causes: [C-05, C-06]
+    voting: 1oo2
+    effects: [FE-05, FE-06]
+    attack_safety_time_s: 600
+    required_response_s: 300
+    reset: manual
+    bypass_permitted: false
+    spurious_trip_cost: Medium. Deployments stop until reset.
+    common_source_accepted: >-
+      Both causes depend on CloudTrail. Accepted for a 1oo2 detection vote
+      because loss of CloudTrail is itself a cause (C-09) with its own function.
+
+  CF-04:
+    name: Supplier bulk extraction
+    hazard: Compromised logistics supplier uses its access to bulk-read order and address data
+    integrity_level: CIL-2
+    causes: [C-07, C-08]
+    voting: 2oo2
+    effects: [FE-07]
+    attack_safety_time_s: 900
+    required_response_s: 450
+    reset: manual
+    bypass_permitted: true
+    bypass_conditions: Supplier's scheduled bulk export window, raised in advance, 4 hour maximum
+    spurious_trip_cost: High. Order fulfilment stops until the supplier role is restored.
+
+  CF-05:
+    name: Loss of audit telemetry
+    hazard: Attacker blinds the sensors before acting
+    integrity_level: CIL-3
+    causes: [C-09]
+    voting: 1oo1
+    effects: [FE-08, FE-09]
+    attack_safety_time_s: 300
+    required_response_s: 120
+    reset: manual
+    bypass_permitted: false
+    spurious_trip_cost: Low. Logging restarts and one principal re-authenticates.
+
+  CF-06:
+    name: Database snapshot exfiltration
+    hazard: Snapshot of the customer database shared to an attacker's account and restored there
+    integrity_level: CIL-2
+    causes: [C-10]
+    voting: 1oo1
+    effects: [FE-10, FE-09]
+    attack_safety_time_s: 600
+    required_response_s: 300
+    reset: manual
+    bypass_permitted: false
+    spurious_trip_cost: Low. Forest never shares production snapshots externally.
